@@ -1,0 +1,8 @@
+[client]
+host=10.211.55.31
+port=3306
+user=root
+password=Root123456
+
+# 远程 MySQL 服务器
+# tls=skip-verify

@@ -1,0 +1,8 @@
+[client]
+host=10.211.55.31
+port=3306
+user=root
+password=Root123456
+
+# 如果 MySQL 服务器使用自签名证书或测试环境，可以跳过 SSL 验证
+# tls=skip-verify

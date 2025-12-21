@@ -65,8 +65,49 @@ const mysqlUserQuery = `
 		    max_questions,
 		    max_updates,
 		    max_connections,
-		    max_user_connections
+		    max_user_connections,
+		    password_expired,
+		    account_locked
 		  FROM mysql.user
+		`
+
+// 查询当前活跃连接数
+const mysqlUserConnectionsQuery = `
+		  SELECT 
+		    USER as user,
+		    HOST as host,
+		    COUNT(*) as active_connections
+		  FROM information_schema.PROCESSLIST 
+		  WHERE USER IS NOT NULL AND USER != 'system user'
+		  GROUP BY USER, HOST
+		`
+
+// 查询历史连接统计（需要 performance_schema 启用）
+const mysqlUserConnectionHistoryQuery = `
+		  SELECT 
+		    USER as user,
+		    HOST as host,
+		    CURRENT_CONNECTIONS as current_connections,
+		    TOTAL_CONNECTIONS as total_connections
+		  FROM performance_schema.accounts
+		  WHERE USER IS NOT NULL
+		`
+
+// 查询 MySQL 错误统计 - 访问拒绝相关错误
+const mysqlErrorStatsQuery = `
+		  SELECT 
+		    CASE ERROR_NUMBER
+		      WHEN 1045 THEN 'access_denied'
+		      WHEN 1044 THEN 'db_access_denied'
+		      WHEN 1142 THEN 'table_access_denied'
+		      WHEN 1143 THEN 'column_access_denied'
+		      ELSE CONCAT('error_', ERROR_NUMBER)
+		    END as error_type,
+		    'all' as hostmask,
+		    COALESCE(SUM_ERROR_RAISED, 0) as failed_attempts
+		  FROM performance_schema.events_errors_summary_global_by_error 
+		  WHERE ERROR_NUMBER IN (1045, 1044, 1142, 1143)
+		    AND SUM_ERROR_RAISED > 0
 		`
 
 // Tunable flags.
@@ -99,6 +140,26 @@ var (
 		prometheus.BuildFQName(namespace, mysqlSubsystem, "max_user_connections"),
 		"The number of max_user_connections by user.",
 		labelNames, nil)
+	userPasswordExpiredDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "user", "password_expired"),
+		"Whether the user password is expired (1=expired, 0=not expired).",
+		labelNames, nil)
+	userAccountLockedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "user", "account_locked"),
+		"Whether the user account is locked (1=locked, 0=unlocked).",
+		labelNames, nil)
+	userActiveConnectionsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "user", "active_connections"),
+		"The number of active connections by user.",
+		labelNames, nil)
+	userTotalConnectionsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "user", "total_connections"),
+		"The total number of connections by user (historical).",
+		labelNames, nil)
+	mysqlErrorStatsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "error", "access_denied_total"),
+		"Total number of access denied errors by error type (authentication failures, permission denials, etc.).",
+		[]string{"error_type"}, nil)
 )
 
 // ScrapeUser collects from `information_schema.processlist`.
@@ -126,6 +187,8 @@ func (ScrapeUser) Scrape(ctx context.Context, instance *instance, ch chan<- prom
 		userRows *sql.Rows
 		err      error
 	)
+
+	// 首先收集用户基本信息
 	userQuery := fmt.Sprint(mysqlUserQuery)
 	userRows, err = db.QueryContext(ctx, userQuery)
 	if err != nil {
@@ -169,6 +232,8 @@ func (ScrapeUser) Scrape(ctx context.Context, instance *instance, ch chan<- prom
 		max_updates            uint32
 		max_connections        uint32
 		max_user_connections   uint32
+		password_expired       string
+		account_locked         string
 	)
 
 	for userRows.Next() {
@@ -208,6 +273,8 @@ func (ScrapeUser) Scrape(ctx context.Context, instance *instance, ch chan<- prom
 			&max_updates,
 			&max_connections,
 			&max_user_connections,
+			&password_expired,
+			&account_locked,
 		)
 
 		if err != nil {
@@ -250,7 +317,214 @@ func (ScrapeUser) Scrape(ctx context.Context, instance *instance, ch chan<- prom
 		ch <- prometheus.MustNewConstMetric(userMaxUpdatesDesc, prometheus.GaugeValue, float64(max_updates), user, host)
 		ch <- prometheus.MustNewConstMetric(userMaxConnectionsDesc, prometheus.GaugeValue, float64(max_connections), user, host)
 		ch <- prometheus.MustNewConstMetric(userMaxUserConnectionsDesc, prometheus.GaugeValue, float64(max_user_connections), user, host)
+
+		// 添加自定义指标
+		logger.Debug("Processing user", "user", user, "host", host, "password_expired", password_expired, "account_locked", account_locked)
+		if passwordExpiredValue, ok := parsePrivilege([]byte(password_expired)); ok {
+			logger.Debug("Adding password_expired metric", "user", user, "value", passwordExpiredValue)
+			ch <- prometheus.MustNewConstMetric(userPasswordExpiredDesc, prometheus.GaugeValue, passwordExpiredValue, user, host)
+		} else {
+			logger.Debug("Failed to parse password_expired", "user", user, "raw_value", password_expired)
+		}
+		if accountLockedValue, ok := parsePrivilege([]byte(account_locked)); ok {
+			logger.Debug("Adding account_locked metric", "user", user, "value", accountLockedValue)
+			ch <- prometheus.MustNewConstMetric(userAccountLockedDesc, prometheus.GaugeValue, accountLockedValue, user, host)
+		} else {
+			logger.Debug("Failed to parse account_locked", "user", user, "raw_value", account_locked)
+		}
+	}
+
+	// 收集活跃连接数统计
+	if err := scrapeUserConnections(ctx, db, ch, logger); err != nil {
+		logger.Warn("Failed to scrape user connections", "error", err)
+		// 不返回错误，继续执行其他指标收集
+	}
+
+	// 收集历史连接统计
+	if err := scrapeUserConnectionHistory(ctx, db, ch, logger); err != nil {
+		logger.Warn("Failed to scrape user connection history", "error", err)
+		// 不返回错误，继续执行其他指标收集
+	}
+
+	// 收集 MySQL 错误统计
+	if err := scrapeMySQLErrorStats(ctx, db, ch, logger); err != nil {
+		logger.Warn("Failed to scrape MySQL error stats", "error", err)
+		// 不返回错误，继续执行其他指标收集
 	}
 
 	return nil
+}
+
+// scrapeUserConnections 收集用户连接统计信息
+func scrapeUserConnections(ctx context.Context, db *sql.DB, ch chan<- prometheus.Metric, logger *slog.Logger) error {
+	connectionRows, err := db.QueryContext(ctx, mysqlUserConnectionsQuery)
+	if err != nil {
+		return fmt.Errorf("failed to query user connections: %w", err)
+	}
+	defer connectionRows.Close()
+
+	var (
+		user              string
+		host              string
+		activeConnections uint32
+	)
+
+	for connectionRows.Next() {
+		err = connectionRows.Scan(&user, &host, &activeConnections)
+		if err != nil {
+			logger.Warn("Failed to scan connection row", "error", err)
+			continue
+		}
+
+		// 清理 host 格式，移除端口号
+		hostParts := strings.Split(host, ":")
+		cleanHost := hostParts[0]
+
+		logger.Debug("Adding active_connections metric", "user", user, "host", cleanHost, "connections", activeConnections)
+		ch <- prometheus.MustNewConstMetric(
+			userActiveConnectionsDesc,
+			prometheus.GaugeValue,
+			float64(activeConnections),
+			user, cleanHost,
+		)
+	}
+
+	return connectionRows.Err()
+}
+
+// scrapeUserConnectionHistory 收集用户历史连接统计信息
+func scrapeUserConnectionHistory(ctx context.Context, db *sql.DB, ch chan<- prometheus.Metric, logger *slog.Logger) error {
+	// 首先检查 performance_schema.accounts 表是否存在
+	var tableExists int
+	checkTableQuery := `
+		SELECT COUNT(*) 
+		FROM information_schema.tables 
+		WHERE table_schema = 'performance_schema' 
+		  AND table_name = 'accounts'
+	`
+
+	if err := db.QueryRowContext(ctx, checkTableQuery).Scan(&tableExists); err != nil {
+		return fmt.Errorf("failed to check accounts table existence: %w", err)
+	}
+
+	if tableExists == 0 {
+		logger.Debug("performance_schema.accounts table not available, skipping connection history")
+		return nil
+	}
+
+	historyRows, err := db.QueryContext(ctx, mysqlUserConnectionHistoryQuery)
+	if err != nil {
+		return fmt.Errorf("failed to query user connection history: %w", err)
+	}
+	defer historyRows.Close()
+
+	var (
+		user               string
+		host               string
+		currentConnections sql.NullInt64
+		totalConnections   sql.NullInt64
+	)
+
+	for historyRows.Next() {
+		err = historyRows.Scan(&user, &host, &currentConnections, &totalConnections)
+		if err != nil {
+			logger.Warn("Failed to scan connection history row", "error", err)
+			continue
+		}
+
+		// 跳过空用户
+		if user == "" {
+			continue
+		}
+
+		// 清理 host 格式
+		cleanHost := strings.Split(host, ":")[0]
+		if cleanHost == "" {
+			cleanHost = "localhost"
+		}
+
+		// 发送总连接数指标
+		if totalConnections.Valid {
+			logger.Debug("Adding total_connections metric", "user", user, "host", cleanHost, "total", totalConnections.Int64)
+			ch <- prometheus.MustNewConstMetric(
+				userTotalConnectionsDesc,
+				prometheus.CounterValue,
+				float64(totalConnections.Int64),
+				user, cleanHost,
+			)
+		}
+	}
+
+	return historyRows.Err()
+}
+
+// scrapeMySQLErrorStats 收集 MySQL 错误统计信息
+func scrapeMySQLErrorStats(ctx context.Context, db *sql.DB, ch chan<- prometheus.Metric, logger *slog.Logger) error {
+
+	// 检查 performance_schema.events_errors_summary_global_by_error 表是否存在
+	var tableExists int
+	checkTableQuery := `
+		SELECT COUNT(*) 
+		FROM information_schema.tables 
+		WHERE table_schema = 'performance_schema' 
+		  AND table_name = 'events_errors_summary_global_by_error'
+	`
+
+	if err := db.QueryRowContext(ctx, checkTableQuery).Scan(&tableExists); err != nil {
+		return fmt.Errorf("failed to check events_errors_summary_global_by_error table existence: %w", err)
+	}
+
+	if tableExists == 0 {
+		logger.Debug("performance_schema.events_errors_summary_global_by_error table not available, skipping access denied errors")
+		return nil
+	}
+
+	logger.Debug("Querying access denied errors using events_errors_summary_global_by_error")
+
+	// 检查是否有包含 "Access denied" 的记录
+	var accessDeniedRows int
+	checkAccessDeniedQuery := "SELECT COUNT(*) FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE '%Access denied%'"
+	if err := db.QueryRowContext(ctx, checkAccessDeniedQuery).Scan(&accessDeniedRows); err != nil {
+		logger.Warn("Failed to check access denied records", "error", err)
+	} else {
+		logger.Debug("Access denied records found", "count", accessDeniedRows)
+	}
+
+	failedRows, err := db.QueryContext(ctx, mysqlUserAccessDeniedQuery)
+	if err != nil {
+		return fmt.Errorf("failed to query user access denied errors: %w", err)
+	}
+	defer failedRows.Close()
+
+	var (
+		errorType      string
+		hostmask       string
+		failedAttempts sql.NullInt64
+		foundRows      int
+	)
+
+	for failedRows.Next() {
+		foundRows++
+		err = failedRows.Scan(&errorType, &hostmask, &failedAttempts)
+		if err != nil {
+			logger.Warn("Failed to scan failed login row", "error", err)
+			continue
+		}
+
+		// 跳过空错误类型或无效数据
+		if errorType == "" || !failedAttempts.Valid {
+			continue
+		}
+
+		logger.Debug("Adding access_denied_errors metric", "error_type", errorType, "hostmask", hostmask, "errors", failedAttempts.Int64)
+		ch <- prometheus.MustNewConstMetric(
+			userAccessDeniedDesc,
+			prometheus.CounterValue,
+			float64(failedAttempts.Int64),
+			errorType, hostmask,
+		)
+	}
+
+	logger.Debug("Access denied errors query completed", "rows_found", foundRows)
+	return failedRows.Err()
 }

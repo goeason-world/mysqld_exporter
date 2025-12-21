@@ -1,0 +1,8 @@
+[client]
+host=127.0.0.1
+port=3306
+user=mysqld_exporter
+password=Exporter@2024!
+
+# Docker 本地环境
+# tls=skip-verify

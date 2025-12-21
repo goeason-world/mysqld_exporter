@@ -1,0 +1,26 @@
+[client]
+host=10.211.55.30
+port=3306
+user=exporter
+password=your_password_here
+
+# 可选：SSL 配置
+# ssl-ca=/path/to/ca.pem
+# ssl-cert=/path/to/client-cert.pem
+# ssl-key=/path/to/client-key.pem
+
+# 可选：Unix socket 连接
+# socket=/var/run/mysqld/mysqld.sock
+
+# 多目标配置示例
+[client.server1]
+host=192.168.1.100
+port=3306
+user=monitor
+password=monitor123
+
+[client.server2]
+host=192.168.1.101
+port=3306
+user=exporter
+password=secret456
